@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    env:
+      MLFLOW_DISABLE_TELEMETRY: "true"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-api.txt
+
+      # Same pinned versions as the Docker image, plus the test tools
+      - name: Install dependencies
+        run: pip install -r requirements-api.txt pytest httpx
+
+      # data/ is git-ignored, so rebuild it (seeded, so identical every time)
+      - name: Generate data
+        run: python generate_data.py
+
+      - name: Train model
+        run: python train.py
+
+      - name: Run tests
+        run: python -m pytest
+
+      - name: Export model
+        run: python export_model.py
+
+      - name: Build Docker image
+        run: docker build -t incident-api .
+
+      # Run the real container and call it, like a user would
+      - name: Smoke test container
+        run: |
+          docker run -d --name api -p 8000:8000 incident-api
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8000/health && break
+            sleep 2
+          done
+          curl -sf http://localhost:8000/health
+          curl -sf -X POST http://localhost:8000/predict \
+            -H "Content-Type: application/json" \
+            -d '{"short_description":"VPN not connecting","description":"Cannot connect to VPN from home"}' | tee out.json
+          grep -q '"action"' out.json
+
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker logs api || true
